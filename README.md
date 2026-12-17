@@ -40,6 +40,7 @@
 | **MKV 有出路** | 浏览器解不了的容器，播放页给出带凭据的 VLC 直链，粘进去就是原画质 |
 | **转码缓存** | 装了 ffmpeg 后，电脑把不兼容的片子转成带索引的 MP4 并缓存，手机浏览器里能像本地文件一样拖 |
 | **缓存位置可选** | 转码缓存默认放在 `%LOCALAPPDATA%`，可在界面里改到任意磁盘，并随时查看占用 |
+| **任意文件下载** | 可选开启。开启后目录里除视频/照片/PDF 外的其他文件（文档、压缩包、音频等）也会列出，点击即可下载到手机 |
 | **零第三方依赖** | 只用 Python 标准库 + Tkinter，不需要 ffmpeg、不需要浏览器驱动（装了 Pillow 会自动启用缩略图） |
 
 ## 快速开始
@@ -61,7 +62,7 @@ pythonw phone_video_app.pyw
 
 1. 点 **添加文件夹** 选一个剧集或相册目录，或点 **添加视频/照片** 挑几个散装文件
 2. 设一个访问密码
-3. 点 **启动服务**，窗口下方出现形如 `http://192.168.1.8:8000` 的地址
+3. 点 **启动服务**，窗口下方会显示访问地址，形如 `http://192.168.1.8:8000`（这是你电脑在局域网里的地址，每台电脑不同，以窗口显示的为准）
 4. 手机连同一个 WiFi，浏览器输入这个地址，输密码即可
 
 > 首次启动如果弹出 Windows 防火墙提示，勾选「专用网络」并允许。
@@ -117,7 +118,8 @@ winget install Gyan.FFmpeg
 - 所有页面都需要密码，未登录只能看到登录框，看不到任何文件信息
 - 连续输错 5 次锁定 60 秒
 - 路径做了越界校验，`../` 之类的请求会被拒绝
-- 只列出视频扩展名，其他文件不会出现在页面里
+- 默认只列出视频、照片、PDF 扩展名，其他文件不会出现在页面里
+- 「任意文件下载」默认关闭；开启后共享目录内的所有文件都可被下载，请只对可信网络使用
 
 **做不到的**
 
@@ -175,12 +177,28 @@ winget install Gyan.FFmpeg
 
 ```
 phone-video/
-├── phone_video_app.pyw    # 主程序（图形界面 + HTTP 服务）
-├── icon.ico               # Windows 图标
-├── icon.png               # README 用图标
-├── 手机看视频.bat          # 双击启动（会检查 Python 是否就位）
-├── tools/打包成exe.bat     # 可选：一键打包成单文件 exe
-├── docs/index.html        # 项目介绍页（可用于 GitHub Pages）
+├── phone_video_app.pyw      # 启动入口（很薄，真正的代码在 phone_video/）
+├── phone_video/             # 程序主体，按职责拆分的包
+│   ├── paths.py             # 程序目录与静态资源路径
+│   ├── constants.py         # 扩展名 / MIME / 编码常量
+│   ├── config.py            # 配置读写（%APPDATA%，可回落程序目录）
+│   ├── cache.py             # 转码缓存目录、容量统计与过期清理
+│   ├── network.py           # 局域网 IP 探测
+│   ├── utils.py             # 杂项工具函数
+│   ├── tools.py             # 查找 ffmpeg / Poppler，NVENC 探测
+│   ├── media.py             # 编码探测、缩略图、PDF 页面渲染
+│   ├── convert.py           # 后台转码任务
+│   ├── templates.py         # HTML / CSS 模板
+│   ├── pages.py             # 页面渲染逻辑
+│   ├── server.py            # HTTP 路由、鉴权、Range 传输
+│   ├── ui.py                # Tkinter 桌面界面
+│   └── cli.py               # 入口与 --serve 调试模式
+├── tests/test_smoke.py      # 冒烟测试（仅标准库 unittest）
+├── icon.ico                 # Windows 图标
+├── icon.png                 # README 用图标
+├── 手机看视频.bat            # 双击启动（会检查 Python 是否就位）
+├── tools/打包成exe.bat       # 可选：一键打包成单文件 exe
+├── docs/index.html          # 项目介绍页（可用于 GitHub Pages）
 ├── README.md
 ├── CHANGELOG.md
 ├── LICENSE
@@ -195,23 +213,43 @@ phone-video/
 
 ```bat
 pip install pyinstaller
-pyinstaller --noconsole --onefile --icon icon.ico --add-data "icon.ico;." phone_video_app.pyw
+pyinstaller --noconsole --onefile --icon icon.ico --add-data "icon.ico;." --name "手机看视频" phone_video_app.pyw
 ```
 
-生成 `dist\phone_video_app.exe`，约 12–15 MB，双击即用。程序已经兼容 PyInstaller 的 `_MEIPASS` 路径，图标和同目录的 `ffmpeg.exe` 都能正确找到。
+生成 `dist\手机看视频.exe`，约 29 MB（含 Pillow），双击即用。程序已经兼容 PyInstaller 的 `_MEIPASS` 路径，图标和同目录的 `ffmpeg.exe` 都能正确找到。
 
 ## 技术说明
 
-整个程序是一个文件：
+代码按职责分层，模块之间单向依赖，改一处不会牵动全身：
 
-- `ThreadingHTTPServer` 提供：`/`（位置列表）、`/browse`（目录）、`/play`（播放页）、`/photo`（看图）、`/pdf`（PDF 阅读器）、`/pdfpage`（逐页渲染）、`/thumb`（缩略图）、`/search`（搜索）、`/stream`（文件流）、`/download`、`/convert`（转码缓存）
+- **基础层**：`paths` / `constants` / `config` / `cache` / `network` / `utils`，不依赖其他业务模块
+- **能力层**：`tools`（外部程序发现）→ `media`（探测、缩略图、PDF 渲染）→ `convert`（后台转码任务）
+- **呈现层**：`templates`（HTML/CSS）→ `pages`（渲染函数）
+- **服务层**：`server`（`ThreadingHTTPServer` 路由、鉴权、Range 传输）
+- **界面层**：`ui`（Tkinter 窗口）→ `cli`（统一入口）
+
+`server` 提供：`/`（位置列表）、`/browse`（目录）、`/play`（播放页）、`/photo`（看图）、`/pdf`（PDF 阅读器）、`/pdfpage`（逐页渲染）、`/thumb`（缩略图）、`/search`（搜索）、`/stream`（文件流）、`/download`、`/convert`（转码缓存）、`/open.m3u`
 - 认证走 Cookie（浏览器）与 HTTP Basic（VLC 等播放器）双通道
 - `/stream` 手动解析 `Range` 请求头并返回 `206 Partial Content`，这是进度条能用的原因
 - 界面用 Tkinter，服务跑在后台线程，关闭窗口即停止
 
+## 开发与测试
+
+跑测试（仅用标准库，不需要 ffmpeg 或 Pillow）：
+
+```bat
+python -m unittest discover -s tests -v
+```
+
+调试时可以用无界面模式启动服务，指定任意目录：
+
+```bat
+python phone_video_app.pyw --serve "D:\Movies" "D:\Photos"
+```
+
 ## Roadmap
 
-- [ ] 打包成免安装 exe（PyInstaller）
+- [x] 打包成免安装 exe（PyInstaller）
 - [ ] 记住每个视频的播放进度
 - [ ] 支持外挂字幕文件
 - [ ] 深色/浅色主题切换
